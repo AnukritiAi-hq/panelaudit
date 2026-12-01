@@ -39,15 +39,19 @@ from . import cpic
 #: is a modelling limit rather than missing work, and saying so is the
 #: point: a tool that quietly produced a CYP2D6 report from rsIDs alone
 #: would be wrong in the way this whole package exists to expose.
-SUPPORTED = ("DPYD", "TPMT", "NUDT15", "CYP2B6", "CYP2C19", "CYP2C9", "CYP3A5")
+SUPPORTED = (
+    "DPYD", "TPMT", "NUDT15", "CYP2B6", "CYP2C19", "CYP2C9", "CYP3A5", "CYP2D6",
+)
+
+#: Genes whose phenotype CPIC keys on a total activity score rather than on
+#: the pair of allele functions. Measured 2026-11-28: for CYP2D6 three of
+#: fifteen function pairs map to two phenotypes each, so the function-pair
+#: lookup every other gene uses is genuinely ambiguous here and would be
+#: confidently wrong. The activity-score lookup is not: 22 distinct scores,
+#: zero ambiguous.
+ACTIVITY_SCORE = ("CYP2D6",)
 
 EXCLUDED: dict[str, str] = {
-    "CYP2D6": (
-        "phenotype depends on copy number as well as allele function — CPIC "
-        "maps one function pair to several phenotypes, and gene deletions and "
-        "duplications cannot be represented by a set of rsIDs at all. An rsID "
-        "panel model would be confidently wrong."
-    ),
     "G6PD": (
         "X-linked. Hemizygous males have no second allele, so the diplotype "
         "model here does not apply, and CPIC publishes no reference allele row "
@@ -183,6 +187,9 @@ class Allele:
     name: str
     rsids: frozenset[str]
     function: str
+    #: CPIC's activity value for this allele, as published ("0.0", "0.25",
+    #: "1.0", or "n/a"). Only meaningful for ACTIVITY_SCORE genes.
+    activity: str | None = None
     #: population -> allele frequency. Empty when CPIC publishes none.
     frequencies: dict[str, float] = field(default_factory=dict, compare=False)
 
@@ -200,6 +207,9 @@ class Gene:
     phenotype_by_functions: dict[frozenset[str], str]
     populations: tuple[str, ...]
     provenance: dict
+    #: total activity score (as CPIC writes it) -> phenotype. Set only for
+    #: ACTIVITY_SCORE genes; None everywhere else.
+    phenotype_by_score: dict[str, str] | None = None
 
     def phenotype(self, function_a: str, function_b: str) -> str | None:
         """CPIC's phenotype for this pair of allele functions."""
@@ -208,6 +218,22 @@ class Gene:
         )
 
     def phenotype_of(self, allele_a: str, allele_b: str) -> str | None:
+        """CPIC's phenotype for this pair of alleles.
+
+        For ACTIVITY_SCORE genes the pair of functions is not enough — CPIC
+        resolves the phenotype from the summed activity score — so this
+        takes that route and never falls back to the ambiguous one.
+        """
+        if self.phenotype_by_score is not None:
+            a, b = self.alleles[allele_a].activity, self.alleles[allele_b].activity
+            if a in (None, "n/a") or b in (None, "n/a"):
+                # CPIC assigns no activity value to Uncertain/Unknown function
+                # alleles, and says so: the diplotype is Indeterminate.
+                return "Indeterminate"
+            total = float(a) + float(b)
+            # CPIC writes whole and quarter scores without trailing noise.
+            key = f"{total:g}" if total % 1 else f"{total:.1f}"
+            return self.phenotype_by_score.get(key)
         return self.phenotype(self.alleles[allele_a].function, self.alleles[allele_b].function)
 
     def reference_frequency(self, population: str) -> tuple[float | None, str]:
@@ -289,6 +315,27 @@ def _allele_rows(symbol: str) -> list[dict[str, str]]:
     return list(csv.DictReader(lines, delimiter="\t"))
 
 
+def _phenotype_by_score(rows: list[dict], symbol: str) -> dict[str, str]:
+    """CPIC's total-activity-score -> phenotype map, verbatim.
+
+    Used for ACTIVITY_SCORE genes, where the function pair is ambiguous.
+    Checked for collisions the same way the function map is: a score that
+    mapped to two phenotypes would be a data change, not something to
+    average over.
+    """
+    seen: dict[str, set[str]] = {}
+    for r in rows:
+        score = r.get("totalactivityscore")
+        result = (r.get("generesult") or "").strip()
+        if score is None or not result:
+            continue
+        seen.setdefault(str(score).strip(), set()).add(result)
+    clashes = {k: sorted(v) for k, v in seen.items() if len(v) > 1}
+    if clashes:  # pragma: no cover - guards against a CPIC data change
+        raise RuntimeError(f"{symbol}: activity score maps to several phenotypes: {clashes}")
+    return {k: next(iter(v)) for k, v in seen.items()}
+
+
 def _phenotype_by_functions(rows: list[dict], symbol: str) -> dict[frozenset[str], str]:
     seen: dict[frozenset[str], set[str]] = {}
     spellings: dict[str, set[str]] = {}
@@ -307,12 +354,16 @@ def _phenotype_by_functions(rows: list[dict], symbol: str) -> dict[frozenset[str
         if len({" ".join(v.split()).casefold() for v in variants}) > 1:  # pragma: no cover
             raise ValueError(f"{symbol}: function key {key!r} covers {sorted(variants)}")
     ambiguous = {tuple(sorted(k)): sorted(v) for k, v in seen.items() if len(v) > 1}
-    if ambiguous:
+    if ambiguous and symbol not in ACTIVITY_SCORE:
         raise ValueError(
             f"{symbol}: CPIC gives one function pair several phenotypes, so it "
             f"cannot be resolved deterministically: {ambiguous}"
         )
-    return {k: next(iter(v)) for k, v in seen.items()}
+    # For an ACTIVITY_SCORE gene the ambiguity is expected and is exactly why
+    # resolution goes through the score instead. The ambiguous pairs are
+    # dropped rather than guessed at, and this map is never consulted for
+    # those genes — Gene.phenotype_of takes the score route.
+    return {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
 
 
 def _name_index(cpic_rows: list[dict]) -> dict[str, dict]:
@@ -343,6 +394,7 @@ def load_gene(symbol: str, refresh: bool = False, frequencies: str = "cpic") -> 
     diplo_rows, diplo_prov = cpic.diplotypes(symbol, refresh)
 
     phenotypes = _phenotype_by_functions(diplo_rows, symbol)
+    scores = _phenotype_by_score(diplo_rows, symbol) if symbol in ACTIVITY_SCORE else None
     index = _name_index(allele_rows)
 
     reference_row = next((index[n] for n in _REFERENCE_NAMES if n in index), None)
@@ -402,6 +454,8 @@ def load_gene(symbol: str, refresh: bool = False, frequencies: str = "cpic") -> 
             name=reference_name,
             rsids=frozenset(),
             function=reference_row["clinicalfunctionalstatus"].strip(),
+            activity=(str(reference_row.get("activityvalue")).strip()
+                      if reference_row.get("activityvalue") is not None else None),
             # The reference allele is defined by the absence of variants, so
             # gnomAD has no row for it either way; it is derived downstream.
             frequencies=dict(reference_row.get("frequency") or {}) if frequencies == "cpic" else {},
@@ -416,6 +470,7 @@ def load_gene(symbol: str, refresh: bool = False, frequencies: str = "cpic") -> 
             # One allele may be defined by several positions; HapB3 is two.
             rsids=frozenset(r.strip() for r in row["rsid"].split(";") if r.strip()),
             function=row["function"].strip(),
+            activity=(row.get("activityvalue") or "").strip() or None,
             frequencies=_freq(cpic_row, frozenset(r.strip() for r in row["rsid"].split(";") if r.strip())),
         )
 
@@ -430,6 +485,12 @@ def load_gene(symbol: str, refresh: bool = False, frequencies: str = "cpic") -> 
     unmapped = sorted(
         {a.function for a in alleles.values() if _fn_key(a.function) not in known}
     )
+    if unmapped and symbol in ACTIVITY_SCORE:
+        # Expected here: CPIC gives Uncertain/Unknown-function alleles no
+        # activity value and no diplotype row, and resolves them to
+        # Indeterminate. That is handled in Gene.phenotype_of, not by
+        # pretending the function is in the vocabulary.
+        unmapped = []
     if unmapped:
         raise GeneNotSupported(
             f"{symbol}: allele function(s) {unmapped} appear nowhere in CPIC's "
@@ -443,6 +504,7 @@ def load_gene(symbol: str, refresh: bool = False, frequencies: str = "cpic") -> 
         alleles=alleles,
         reference=reference_name,
         phenotype_by_functions=phenotypes,
+        phenotype_by_score=scores,
         populations=tuple(sorted(populations)),
         provenance={
             "allele": allele_prov,

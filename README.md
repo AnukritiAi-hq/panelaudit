@@ -37,13 +37,30 @@ but "adding rs112766203 fixes 1,176 wrong calls per 100,000 people here".
 
 ## Genes
 
-Audited: **DPYD, TPMT, NUDT15, CYP2B6, CYP2C19, CYP2C9, CYP3A5.**
+Audited: **DPYD, TPMT, NUDT15, CYP2B6, CYP2C19, CYP2C9, CYP3A5, CYP2D6.**
 
-Refused, with reasons — `python -m panelaudit --genes`. CYP2D6 because
-phenotype depends on copy number, which no set of rsIDs can express. G6PD
+CYP2D6 resolves through CPIC's **total activity score**, not through the
+pair of allele functions every other gene uses. That distinction is load
+bearing: measured 2026-11-28, three of fifteen CYP2D6 function pairs map to
+two phenotypes each, so the function-pair lookup is genuinely ambiguous here
+and would be confidently wrong. The activity-score map is not — 22 distinct
+scores, zero collisions.
+
+Structural alleles are **absent by construction**: `*5` (whole-gene
+deletion), the hybrids, and every `*N`x multiplication have no rsID-mapped
+defining position, so they cannot enter the allele table at all. One
+consequence is arithmetic rather than statistical. The highest activity
+value CPIC assigns a non-structural allele is 1.0, a diplotype is two
+alleles, so the greatest reachable score is 2.0 — and Ultrarapid Metabolizer
+requires 2.5. **A panel defined by variant positions alone can never report a
+CYP2D6 Ultrarapid Metabolizer.** Not rarely. Never. That is the codeine and
+tramadol hazard direction.
+
+Refused, with reasons — `python -m panelaudit --genes`. G6PD
 because it is X-linked. NAT2 because the engine's table records a
-phenotype term in its function column. SLCO1B1, VKORC1, CYP1A2, CYP3A4
-because the tables needed do not exist.
+phenotype term in its function column. UGT1A1 because three alleles share
+one defining position and do not share a function. SLCO1B1, VKORC1, CYP1A2,
+CYP3A4 because the tables needed do not exist.
 
 Refusing by name beats producing a confidently wrong report, which is the
 failure this whole package exists to expose.
